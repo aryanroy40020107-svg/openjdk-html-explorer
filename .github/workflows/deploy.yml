@@ -1,0 +1,72 @@
+name: Build and Deploy OpenJDK Timeline Explorer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout script repository
+        uses: actions/checkout@v5
+
+      - name: Sparse-checkout OpenJDK javac & HotSpot JIT across 4 eras
+        run: |
+          set -euo pipefail
+          git config --global advice.detachedHead false
+          mkdir -p /tmp/repos
+
+          # 1. OpenJDK 7 baseline (pre-Jigsaw directory layout)
+          git clone --depth 1 --filter=blob:none --sparse --branch jdk7-b147 \
+            https://github.com/openjdk/jdk.git /tmp/repos/jdk7-b147
+          git -C /tmp/repos/jdk7-b147 sparse-checkout set --no-cone \
+            /langtools/src/share/classes/com/sun/tools/javac/ \
+            /hotspot/src/share/vm/interpreter/ \
+            /hotspot/src/share/vm/c1/ \
+            /hotspot/src/share/vm/opto/ \
+            /hotspot/src/share/vm/runtime/
+
+          # 2. Resolve latest numbered jdk-X+Y tag from openjdk/jdk
+          LATEST_TAG=$(
+            git ls-remote --tags --refs https://github.com/openjdk/jdk.git 'refs/tags/jdk-*+*' \
+              | awk -F/ '{print $3}' \
+              | grep -E '^jdk-[0-9]+\+[0-9]+$' \
+              | sort -V \
+              | tail -n 1
+          )
+          test -n "$LATEST_TAG"
+          echo "Resolved latest OpenJDK tag: $LATEST_TAG"
+
+          # 3. Modular Jigsaw era (jdk-11+28, jdk-21+35, and latest)
+          for PAIR in "jdk-11+28:jdk-11+28" "jdk-21+35:jdk-21+35" "$LATEST_TAG:jdk-latest"; do
+            SRC_TAG="${PAIR%%:*}"
+            DST_DIR="${PAIR##*:}"
+            git clone --depth 1 --filter=blob:none --sparse --branch "$SRC_TAG" \
+              https://github.com/openjdk/jdk.git "/tmp/repos/$DST_DIR"
+            git -C "/tmp/repos/$DST_DIR" sparse-checkout set --no-cone \
+              /src/jdk.compiler/share/classes/com/sun/tools/javac/ \
+              /src/hotspot/share/interpreter/ \
+              /src/hotspot/share/c1/ \
+              /src/hotspot/share/opto/ \
+              /src/hotspot/share/runtime/ \
+              /src/hotspot/share/gc/z/
+          done
+
+      - name: Generate Multi-Version Clickable HTML
+        run: |
+          python3 build_html.py /tmp/repos /tmp/site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/site
+
+      - name: Deploy to GitHub Pages
+        uses: actions/deploy-pages@v4
